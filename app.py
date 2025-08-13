@@ -1,11 +1,11 @@
-
-import os, requests
-from fastapi import FastAPI, Request, Header
+import os, json, requests
+from fastapi import FastAPI, Request, Header, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional
 
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", """
 You are “Yokeru Support,” a warm, calm PHONE agent. Never interrupt.
 Follow this order: consent → verify TWO details → confirm organisation → identify device →
@@ -17,59 +17,117 @@ ESCALATION_NUMBER = os.environ.get("ESCALATION_NUMBER", "+15555550123")
 LLM_SHARED_SECRET = os.environ.get("LLM_SHARED_SECRET", "")
 
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
 app = FastAPI()
 
+# --- Simple health checks (optional) ---
+@app.get("/")
+def root(): return {"ok": True}
+@app.get("/health")
+def health(): return {"ok": True}
+
+# --- HTTP fallback endpoint (optional; not used by Retell LLM) ---
 class Msg(BaseModel):
     role: str
     content: str
-
 class ChatRequest(BaseModel):
     messages: List[Msg]
     metadata: Optional[dict] = None
 
-def call_openai(messages):
-    oai_messages = [{"role":"system","content": SYSTEM_PROMPT}]
-    oai_messages += [{"role":m.role, "content":m.content} for m in messages]
+def oai(messages: List[Msg]) -> str:
+    msgs = [{"role":"system","content": SYSTEM_PROMPT}]
+    msgs += [{"role":m.role,"content":m.content} for m in messages]
+    if not OPENAI_API_KEY:
+        return "Hello from Yokeru Support (dry-run). I received your message."
     r = requests.post(
         OPENAI_URL,
         headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-        json={"model": OPENAI_MODEL, "messages": oai_messages, "temperature": 0.4},
+        json={"model": OPENAI_MODEL, "messages": msgs, "temperature": 0.4},
         timeout=30,
     )
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]
 
-def should_transfer(text: str) -> bool:
-    t = (text or "").lower()
-    for k in ["emergency","ambulance","can't breathe","cant breathe","chest pain","fell","fallen","bleeding","help now"]:
-        if k in t:
-            return True
-    return False
-
 @app.post("/retell-llm")
 async def retell_llm(req: Request, authorization: Optional[str] = Header(default=None)):
-    # Simple bearer auth for Retell -> your server
     if LLM_SHARED_SECRET:
-        if not authorization or not authorization.startswith("Bearer "):
-            return JSONResponse({"error": "missing bearer token"}, status_code=401)
-        token = authorization.split(" ",1)[1]
-        if token != LLM_SHARED_SECRET:
-            return JSONResponse({"error": "invalid token"}, status_code=403)
-
+        if not authorization or not authorization.startswith("Bearer ") or authorization.split(" ",1)[1] != LLM_SHARED_SECRET:
+            return JSONResponse({"error":"unauthorized"}, status_code=401)
     data = await req.json()
-    msgs = data.get("messages") or data.get("history") or []
-    messages = [Msg(**m) for m in msgs]
-    # Ask OpenAI for the next turn
-    reply = call_openai(messages)
+    msgs = [Msg(**m) for m in data.get("messages", [])]
+    reply = oai(msgs)
+    return JSONResponse({"content": reply, "action": None})
 
-    # Minimal "action" support: transfer on emergency or [[TRANSFER]] marker
-    last_user = " ".join([m.content for m in messages if m.role in ("user","caller","client")][-3:])
-    action = None
-    if should_transfer(last_user) or "[[TRANSFER]]" in reply:
-        action = {"type":"transfer_call", "phone_number": ESCALATION_NUMBER}
-        if "[[TRANSFER]]" not in reply:
-            reply += "\n\nPlease hold while I connect you to a specialist."
+# --- Helpers ---
+EMERGENCY = ["emergency","ambulance","can't breathe","cant breathe","chest pain","fell","fallen","bleeding","help now"]
+def is_emergency(text: str) -> bool:
+    t = (text or "").lower()
+    return any(k in t for k in EMERGENCY)
 
-    return JSONResponse({"content": reply, "action": action})
+def transcript_to_text(transcript: list) -> str:
+    # Retell sends a list of utterances; condense recent turns for the LLM
+    parts = []
+    for u in transcript[-8:]:
+        who = u.get("role") or u.get("speaker") or "user"
+        content = u.get("content") or u.get("text") or ""
+        parts.append(f"{who}: {content}")
+    return "\n".join(parts)
+
+async def ws_send_json(ws: WebSocket, payload: dict):
+    await ws.send_text(json.dumps(payload))
+
+# --- WebSocket for Retell Custom LLM ---
+# Support BOTH patterns:
+#   wss://your-app/llm-websocket/{call_id}
+#   wss://your-app/{call_id}   (Retell may append /call_... directly)
+async def _handle_llm_socket(ws: WebSocket, call_id: str):
+    await ws.accept()
+    # optional: send config so Retell may ping us
+    await ws_send_json(ws, {"response_type":"config", "config":{"auto_reconnect": True, "call_details": False}})
+    # optional: send empty first response so agent waits for user
+    await ws_send_json(ws, {"response_type":"response","response_id":0,"content":"","content_complete":True})
+
+    try:
+        while True:
+            msg = await ws.receive_text()
+            data = json.loads(msg)
+            itype = data.get("interaction_type")
+
+            if itype == "ping_pong":
+                # echo back ping to keepalive
+                await ws_send_json(ws, {"response_type":"ping_pong","timestamp": data.get("timestamp")})
+                continue
+
+            if itype in ("response_required","reminder_required"):
+                rid = data.get("response_id", 0)
+                transcript = data.get("transcript", [])
+                last_user = " ".join(
+                    [u.get("content","") for u in transcript if (u.get("role")=="user" or u.get("speaker")=="user")][-3:]
+                )
+
+                # build a short prompt from transcript, ask OpenAI
+                reply_text = oai([Msg(role="user", content=transcript_to_text(transcript))])
+
+                # escalate if emergency or model asks
+                resp = {"response_type":"response","response_id": rid,
+                        "content": reply_text, "content_complete": True}
+                if is_emergency(last_user) or "[[TRANSFER]]" in reply_text:
+                    resp["transfer_number"] = ESCALATION_NUMBER
+                    if "[[TRANSFER]]" not in reply_text:
+                        resp["content"] = reply_text + "\n\nPlease hold while I connect you to a specialist."
+                await ws_send_json(ws, resp)
+
+            # ignore update_only / call_details for this simple demo
+
+    except WebSocketDisconnect:
+        return
+
+@app.websocket("/llm-websocket/{call_id}")
+async def ws_llm(ws: WebSocket, call_id: str):
+    await _handle_llm_socket(ws, call_id)
+
+@app.websocket("/{call_id}")
+async def ws_llm_root(ws: WebSocket, call_id: str):
+    # Handles the case where Retell connects to /call_... at the root
+    await _handle_llm_socket(ws, call_id)
+
